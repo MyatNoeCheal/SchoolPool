@@ -46,28 +46,146 @@ function ensureRota($gid) {
 
 // Estimate the car's route: pick children up nearest-first from the driver's home, then drop each school in start order.
 // Road distance is straight-line x1.3 and average speed 20 km/h (estimates, not live traffic).
+function osrmRoute($pts) {
+  // OSRM expects longitude,latitude. Keep this server-side so browser clients
+  // do not need to know the routing endpoint.
+  if (count($pts) < 2) return null;
+  $coords = [];
+  foreach ($pts as $p) {
+    $coords[] = rawurlencode(number_format((float)$p[1], 6, '.', '') . ',' . number_format((float)$p[0], 6, '.', ''));
+  }
+  $url = 'https://router.project-osrm.org/route/v1/driving/' . implode(';', $coords)
+       . '?overview=false&steps=false&annotations=false';
+
+  $ch = curl_init($url);
+  curl_setopt_array($ch, [
+    CURLOPT_RETURNTRANSFER => true,
+    CURLOPT_CONNECTTIMEOUT => 3,
+    CURLOPT_TIMEOUT => 8,
+    CURLOPT_HTTPHEADER => ['User-Agent: SchoolPool/1.0 (local development)'],
+    CURLOPT_FOLLOWLOCATION => true
+  ]);
+  $body = curl_exec($ch);
+  $http = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+  curl_close($ch);
+
+  if (!$body || $http !== 200) return null;
+  $j = json_decode($body, true);
+  if (!is_array($j) || ($j['code'] ?? '') !== 'Ok' || empty($j['routes'][0])) return null;
+
+  $route = $j['routes'][0];
+  return [
+    'distance_km' => ((float)$route['distance']) / 1000,
+    'duration_min' => ((float)$route['duration']) / 60,
+    'legs' => $route['legs'] ?? []
+  ];
+}
+
+// Uses the real road network when the routing service is available.
+// If it is temporarily unavailable, the old local estimate is used as a safe fallback.
 function scheduleCheck($home, $kids, $depart) {
-  $kmPerMin = 20 / 60; $warn = []; $eta = [];
-  $t = $depart; $pos = $home; $left = $kids;
+  $kmPerMin = 20 / 60;
+  $warn = []; $eta = [];
+
+  // Build a practical pickup order: nearest child first, then school order.
+  $t = $depart; $pos = $home; $left = array_values($kids); $pickupOrder = [];
   while ($left) {
     $best = 0; $bd = INF;
-    foreach ($left as $i => $k) { $d = hav($pos[0], $pos[1], (float)$k['home_lat'], (float)$k['home_lng']); if ($d < $bd) { $bd = $d; $best = $i; } }
-    $k = $left[$best]; unset($left[$best]);
-    $t += $bd * 1.3 / $kmPerMin + 3;
+    foreach ($left as $i => $k) {
+      $d = hav($pos[0], $pos[1], (float)$k['home_lat'], (float)$k['home_lng']);
+      if ($d < $bd) { $bd = $d; $best = $i; }
+    }
+    $k = $left[$best];
+    array_splice($left, $best, 1);
+    $pickupOrder[] = $k;
     $pos = [(float)$k['home_lat'], (float)$k['home_lng']];
-    $eta[$k['id']] = hhmm($t);
-    if ($t > mins($k['pickup_time']) + 5) $warn[] = $k['name'] . ' would be picked up at ' . hhmm($t) . ', later than the set pickup time.';
   }
-  $sorted = $kids; usort($sorted, fn($x, $y) => mins($x['school_start']) <=> mins($y['school_start']));
-  $done = [];
+
+  $sorted = $kids;
+  usort($sorted, fn($x, $y) => mins($x['school_start']) <=> mins($y['school_start']));
+  $schoolOrder = []; $done = [];
   foreach ($sorted as $k) {
-    if (isset($done[$k['school_id']])) continue; $done[$k['school_id']] = true;
+    if (isset($done[$k['school_id']])) continue;
+    $done[$k['school_id']] = true;
+    $schoolOrder[] = $k;
+  }
+
+  $routePts = [$home];
+  foreach ($pickupOrder as $k) $routePts[] = [(float)$k['home_lat'], (float)$k['home_lng']];
+  foreach ($schoolOrder as $k) $routePts[] = [(float)$k['school_lat'], (float)$k['school_lng']];
+
+  $road = osrmRoute($routePts);
+  $usingRoad = $road !== null;
+
+  // OSRM returns one leg per pair of supplied coordinates.
+  // We add a small 3-minute pickup dwell time after each child.
+  if ($usingRoad) {
+    $t = $depart;
+    $leg = 0;
+
+    foreach ($pickupOrder as $k) {
+      $seconds = (float)($road['legs'][$leg]['duration'] ?? 0);
+      if (!$seconds && isset($road['legs'][$leg]['distance'])) {
+        $seconds = ((float)$road['legs'][$leg]['distance'] / 1000) / 20 * 3600;
+      }
+      $t += $seconds / 60 + 3;
+      $eta[$k['id']] = hhmm($t);
+      if ($t > mins($k['pickup_time']) + 5)
+        $warn[] = $k['name'] . ' would be picked up at ' . hhmm($t) . ', later than the set pickup time.';
+      $leg++;
+    }
+
+    foreach ($schoolOrder as $k) {
+      $seconds = (float)($road['legs'][$leg]['duration'] ?? 0);
+      if (!$seconds && isset($road['legs'][$leg]['distance'])) {
+        $seconds = ((float)$road['legs'][$leg]['distance'] / 1000) / 20 * 3600;
+      }
+      $t += $seconds / 60;
+      foreach ($kids as $c) {
+        if ($c['school_id'] == $k['school_id'] && $t > mins($c['school_start']) - 10)
+          $warn[] = $c['name'] . ' would reach ' . $c['school_name'] . ' at ' . hhmm($t) . ', too late for the start.';
+      }
+      $leg++;
+    }
+
+    return [
+      'ok' => !$warn,
+      'warnings' => array_values(array_unique($warn)),
+      'eta' => $eta,
+      'route' => [
+        'source' => 'road',
+        'distance_km' => round($road['distance_km'], 2),
+        'duration_min' => round($road['duration_min'])
+      ]
+    ];
+  }
+
+  // Offline/fallback calculation: preserves the existing demo behaviour if OSRM
+  // cannot be reached from the local PHP server.
+  $t = $depart; $pos = $home;
+  foreach ($pickupOrder as $k) {
+    $d = hav($pos[0], $pos[1], (float)$k['home_lat'], (float)$k['home_lng']);
+    $t += $d * 1.3 / $kmPerMin + 3;
+    $eta[$k['id']] = hhmm($t);
+    if ($t > mins($k['pickup_time']) + 5)
+      $warn[] = $k['name'] . ' would be picked up at ' . hhmm($t) . ', later than the set pickup time.';
+    $pos = [(float)$k['home_lat'], (float)$k['home_lng']];
+  }
+  foreach ($schoolOrder as $k) {
     $t += hav($pos[0], $pos[1], (float)$k['school_lat'], (float)$k['school_lng']) * 1.3 / $kmPerMin;
     $pos = [(float)$k['school_lat'], (float)$k['school_lng']];
-    foreach ($kids as $c) if ($c['school_id'] == $k['school_id'] && $t > mins($c['school_start']) - 10)
-      $warn[] = $c['name'] . ' would reach ' . $c['school_name'] . ' at ' . hhmm($t) . ', too late for the start.';
+    foreach ($kids as $c) {
+      if ($c['school_id'] == $k['school_id'] && $t > mins($c['school_start']) - 10)
+        $warn[] = $c['name'] . ' would reach ' . $c['school_name'] . ' at ' . hhmm($t) . ', too late for the start.';
+    }
   }
-  return ['ok' => !$warn, 'warnings' => array_values(array_unique($warn)), 'eta' => $eta];
+
+  return [
+    'ok' => !$warn,
+    'warnings' => array_values(array_unique($warn)),
+    'eta' => $eta,
+    'route' => ['source' => 'estimate', 'distance_km' => null, 'duration_min' => null]
+  ];
 }
 
 try { switch ($a) {
