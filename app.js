@@ -33,7 +33,7 @@ const mk=(ll,c,t)=>L.circleMarker(ll,{radius:8,color:'#fff',weight:2,fillColor:c
 // ---------- verification ----------
 const LAYERS={phone:['Phone number','+95 9 …'],id:['Government ID number','ID / NRC number'],license:['Driving licence','Licence number'],vehicle:['Vehicle registration','Registration / blue-book number']};
 async function verifyView(){const r=await api('verif_list');const need=U.role==='driver'?['phone','id','license','vehicle']:['phone','id'];const st=Object.fromEntries(r.layers.map(l=>[l.layer,l.status]));const ex=await api('expiring');const today=new Date().toISOString().slice(0,10);
- P(`<div class="card"><h2>Verification</h2><p class="mute">${U.suspended?'<span class="weak">Your account is suspended pending review. You cannot book or publish until an admin reactivates it.</span>':r.verified?'All layers approved. You are fully verified.':'Each layer is reviewed before you can book or publish.'}</p>
+ P(`<div class="card"><h2>Verification</h2><p class="mute">${U.suspended?'<span class="weak">Your account is suspended pending review. You cannot join a shared ride until an admin reactivates it.</span>':r.verified?'All layers approved. You are fully verified.':'Each layer is reviewed before you can join a shared ride. Drivers need licence and vehicle approval before starting a group.'}</p>
  ${ex.map(x=>`<p class="weak">⚠ ${esc(LAYERS[x.layer][0])} ${x.days<0?'expired on '+esc(x.expires)+'. Upload a new one.':'expires in '+x.days+' day(s).'}</p>`).join('')}
  ${need.map(l=>`<div class="card" style="margin-top:8px"><div class="row"><h3>${LAYERS[l][0]}</h3>${badge(st[l]||'not submitted',st[l]==='approved'?'':'w')}</div>
  <input id="v_${l}" placeholder="${LAYERS[l][1]}">
@@ -46,7 +46,7 @@ async function vsave(){const d={};['make','model','plate','color','year','seats'
 
 // ---------- rider: students ----------
 async function studentsView(){const s=await api('students');
- P(`<div class="card"><h2>Students</h2>${s.map(x=>`<div class="row" style="margin:6px 0"><span>${esc(x.name)} <span class="mute">${esc(x.school)}, ${esc(x.grade)}</span></span>${badge(x.status,x.status==='approved'?'':'w')}</div>`).join('')||'<p class="mute">Add your child to start booking.</p>'}</div>
+ P(`<div class="card"><h2>Students</h2>${s.map(x=>`<div class="row" style="margin:6px 0"><span>${esc(x.name)} <span class="mute">${esc(x.school)}, ${esc(x.grade)}</span></span>${badge(x.status,x.status==='approved'?'':'w')}</div>`).join('')||'<p class="mute">Add your child to start a shared ride.</p>'}</div>
  <div class="card"><h3>Add a student</h3><label>Name<input id="sn"></label><label>Grade<input id="sg"></label><label>School<select id="ss">${schoolOpts()}</select></label><label>School enrolment number<input id="sno"></label><button class="p" onclick="sadd()">Submit for verification</button></div>`)}
 async function sadd(){await api('student_add',{name:val('sn'),grade:val('sg'),school_id:val('ss'),school_no:val('sno')});studentsView()}
 
