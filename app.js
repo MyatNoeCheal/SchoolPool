@@ -3,7 +3,7 @@ let U,map,grp,onClick=null,timer=null,watch=null,schools=[],cur='',pickup=null,p
 // Tab IDs must match the view functions below (the go() dispatcher calls
 // `${id}View`).
 const TABS={
- rider:[['shared','Shared rides'],['students','Children'],['track','Live tracking'],['trust','Trusted contacts'],['verify','Verification']],
+ rider:[['shared','Shared rides'],['students','Children'],['verify','Verification']],
  driver:[['mine','My schedules'],['post','Post a schedule'],['verify','Verification']],
  admin:[['review','Review queue']]
 };
@@ -21,7 +21,7 @@ function authView(){$('#app').innerHTML=`<div class="auth card"><h2>SchoolPool</
 async function login(){const r=await api('login',{email:val('em'),pass:val('pw')});sessionStorage.setItem('tok',r.token);boot()}
 async function signup(){const r=await api('register',{email:val('em'),pass:val('pw'),name:val('nm'),phone:val('ph'),role:val('ro')});sessionStorage.setItem('tok',r.token);boot()}
 async function logout(){stopWatch();await api('logout');sessionStorage.removeItem('tok');location.href='landing.php'}
-function shell(){const tabs=TABS[U.role];$('#app').innerHTML=`<div class="shell"><header><div class="brand-block"><div class="brand-mark">SP</div><div><h1>SchoolPool</h1><div class="account-line">${esc(U.name)} · Parent</div></div></div><nav>${tabs.map(t=>`<button data-t="${t[0]}">${t[1]}</button>`).join('')}</nav><button class="s logout-btn" onclick="logout()">Log out</button></header><div id="panel"></div><div id="map"><div class="map-label"><b>SchoolPool map</b><span>Pickup points and active rides appear here</span></div></div></div>`;
+function shell(){const tabs=TABS[U.role];$('#app').innerHTML=`<div class="shell"><header><div class="brand-block"><div class="brand-mark">SP</div><div><h1>SchoolPool</h1><div class="account-line">${esc(U.name)} · ${U.role==='rider'?'Family account':esc(U.role)}</div></div></div><nav>${tabs.map(t=>`<button data-t="${t[0]}">${t[1]}</button>`).join('')}</nav><button class="s logout-btn" onclick="logout()">Log out</button></header><div id="panel"></div><div id="map"><div class="map-label"><b>SchoolPool map</b><span>Pickup points and active rides appear here</span></div></div></div>`;
  initMap();document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>go(b.dataset.t));go(tabs[0][0])}
 function initMap(){map=L.map('map').setView([16.81,96.15],12);L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{attribution:'© OpenStreetMap'}).addTo(map);grp=L.layerGroup().addTo(map);map.on('click',e=>onClick&&onClick(e.latlng))}
 function go(t){cur=t;clearInterval(timer);if(window.City3D)City3D.hide();onClick=null;grp.clearLayers();fitted=false;document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.t===t));$('#panel').innerHTML='';const view=window[t+'View'];if(typeof view!=='function'){console.error('Missing app view:',t+'View');P('<div class="card"><h2>This section is unavailable</h2><p class="mute">Please choose another section.</p></div>');return}view()}
