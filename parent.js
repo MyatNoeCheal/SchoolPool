@@ -242,8 +242,68 @@ function tripPanelHtml(gid, tv) {
       </div>`).join('') + `<button class="d" onclick="endTrip(${gid})">End ride</button>`;
   }
   const start = tv.is_driver && !t ? `<button class="p" onclick="startTrip(${gid})">Start today's ride</button>` : '';
-  return `<div class="share" style="margin-top:10px">${head}</div>${rows}${actions}${start}`;
+  return `<div class="share" style="margin-top:10px">${head}</div>${demoGpsPanel(gid, tv)}${rows}${actions}${start}`;
 }
+
+// ---------- demo GPS simulator ----------
+let srDemo = { enabled:false, points:[], index:0, gid:null, timer:null };
+
+function demoGpsPanel(gid, tv) {
+  if (!tv.is_driver || !tv.trip || tv.trip.status !== 'en_route') return '';
+  const label = srDemo.enabled ? (srDemo.points[srDemo.index]?.label || 'Simulated location') : 'Real GPS';
+  return `
+    <div class="demo-gps">
+      <div class="row">
+        <div><b>Demo GPS</b><div class="mute">Use simulated movement for presentations</div></div>
+        <span class="badge b">${srDemo.enabled ? 'SIMULATION ON' : 'OFF'}</span>
+      </div>
+      <div class="demo-gps-current">📍 ${esc(label)}</div>
+      <div class="demo-gps-actions">
+        <button class="s" onclick="enableDemoGps(${gid})">${srDemo.enabled ? 'Reset' : 'Start simulation'}</button>
+        ${srDemo.enabled ? `
+          <button class="p" onclick="demoGpsNext(${gid})" ${srDemo.index >= srDemo.points.length - 1 ? 'disabled' : ''}>Move to next stop</button>
+          <button class="link" onclick="disableDemoGps()">Use real GPS</button>
+        ` : ''}
+      </div>
+      <div class="demo-gps-note">Presentation mode only. No physical travel is required.</div>
+    </div>`;
+}
+
+async function enableDemoGps(gid) {
+  stopSharing();
+  const data = await papi('trip_demo_points', { group_id: gid });
+  if (!data.points || data.points.length < 2) return toast('Demo route points are not available.');
+  srDemo = { enabled:true, points:data.points, index:0, gid, timer:null };
+  await postDemoGps();
+  refreshTrips();
+  toast('Demo GPS started at your home.');
+}
+
+async function postDemoGps() {
+  if (!srDemo.enabled || !srDemo.points[srDemo.index]) return;
+  const p = srDemo.points[srDemo.index];
+  await papi('trip_location', {
+    group_id: srDemo.gid,
+    lat:p.lat, lng:p.lng, acc:8
+  }, true);
+}
+
+async function demoGpsNext(gid) {
+  if (!srDemo.enabled || srDemo.gid !== gid) return;
+  if (srDemo.index >= srDemo.points.length - 1) return toast('Demo route is complete.');
+  srDemo.index++;
+  await postDemoGps();
+  refreshTrips();
+  const p = srDemo.points[srDemo.index];
+  toast('Simulated location: ' + p.label);
+}
+
+function disableDemoGps() {
+  srDemo = { enabled:false, points:[], index:0, gid:null, timer:null };
+  refreshTrips();
+  toast('Real GPS mode selected.');
+}
+
 
 function updateTripMarker(tv) {
   if (srTripMk) { grp.removeLayer(srTripMk); srTripMk = null; }
@@ -268,6 +328,7 @@ async function refreshTrips() {
 
 // The driver's phone shares its position about every 5 seconds
 function startSharing(gid) {
+  if (srDemo.enabled && srDemo.gid === gid) return;
   if (srTripWatch !== null) return;
   if (!navigator.geolocation) { toast('This device cannot share location. Use the buttons to log each child.'); return; }
   srTripWatch = navigator.geolocation.watchPosition(p => {
