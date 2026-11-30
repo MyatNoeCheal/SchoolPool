@@ -477,6 +477,48 @@ case 'trip_start': {
 }
 
 // Driver's phone posts its position while the trip is running
+
+case 'trip_demo_points': {
+  $u = need();
+  $gid = (int)req('group_id', $in);
+  $g = groupRow($gid);
+  if (!$g || $g['status'] !== 'active') out(['error' => 'The group is not active.'], 409);
+  $rota = todayRota($gid);
+  if ((int)$rota['driver_id'] !== (int)$u['id']) out(['error' => 'Only today\'s driver can use the demo GPS.'], 403);
+  $home = homeOf($u['id']);
+  if (!$home || $home['home_lat'] === null || $home['home_lng'] === null) out(['error' => 'Save your home location first.'], 422);
+  $points = [[
+    'label' => 'Driver home',
+    'lat' => (float)$home['home_lat'],
+    'lng' => (float)$home['home_lng']
+  ]];
+  foreach (kidsInGroup($gid) as $k) {
+    $points[] = [
+      'label' => $k['name'] . ' pickup',
+      'lat' => (float)$k['home_lat'],
+      'lng' => (float)$k['home_lng']
+    ];
+  }
+  $schools = [];
+  foreach (kidsInGroup($gid) as $k) {
+    if (!isset($schools[$k['school_id']])) {
+      $schools[$k['school_id']] = [
+        'label' => $k['school_name'],
+        'lat' => (float)$k['school_lat'],
+        'lng' => (float)$k['school_lng']
+      ];
+    }
+  }
+  foreach ($schools as $school) {
+    $points[] = [
+      'label' => $school['label'] . ' drop-off',
+      'lat' => $school['lat'],
+      'lng' => $school['lng']
+    ];
+  }
+  out(['points' => $points]);
+}
+
 case 'trip_location': {
   $u = need();
   $gid = (int)req('group_id', $in);
