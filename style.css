@@ -262,3 +262,11 @@ header h1{font-size:21px;margin:0;color:var(--ink)}
   #panel{padding:18px}
   .map-label{display:none}
 }
+
+
+/* ---------- demo GPS simulator ---------- */
+.demo-gps{margin:10px 0;padding:13px 14px;border:1px dashed #c9c4b8;border-radius:10px;background:#fbfaf7}
+.demo-gps-current{margin-top:10px;padding:9px 10px;border-radius:8px;background:#fff;border:1px solid var(--line);font-weight:600}
+.demo-gps-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.demo-gps-actions button{margin-top:10px}
+.demo-gps-note{margin-top:8px;color:var(--mute);font-size:12px}
