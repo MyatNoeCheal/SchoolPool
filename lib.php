@@ -13,7 +13,11 @@ function tooManyAttempts($email){return (int)q("SELECT COUNT(*) FROM login_attem
 function logAttempt($email){q('INSERT INTO login_attempts(email) VALUES(?)',[$email]);}
 // Detour rule: extra distance must stay within 25% of the direct drive (plus 0.5 km). Returns [ok, extra_km, direct_km].
 function detourCheck($pts){$n=count($pts)-1;$direct=hav($pts[0][0],$pts[0][1],$pts[$n][0],$pts[$n][1]);$extra=pathLen($pts)-$direct;return [$extra<=$direct*0.25+0.5,$extra,$direct];}
-function need($role=null){$u=me();if(!$u)out(['error'=>'Please log in first.'],401);if($role&&$u['role']!==$role&&$u['role']!=='admin')out(['error'=>'This action is not available for your account type.'],403);return $u;}
+// Families have one account type, 'parent'. Old 'rider'/'driver' checks accept a parent;
+// whether a parent may DRIVE is decided by isVerified($id,'driver') (approved licence + vehicle).
+function need($role=null){$u=me();if(!$u)out(['error'=>'Please log in first.'],401);
+ $ok=!$role||$u['role']==='admin'||$u['role']===$role||($u['role']==='parent'&&in_array($role,['rider','driver']));
+ if(!$ok)out(['error'=>'This action is not available for your account type.'],403);return $u;}
 function hav($a,$b,$c,$d){$r=6371;$p=M_PI/180;$x=sin(($c-$a)*$p/2)**2+cos($a*$p)*cos($c*$p)*sin(($d-$b)*$p/2)**2;return 2*$r*asin(sqrt($x));}
 function segDist($p,$a,$b){ // km from point to segment, local flat projection
  $k=111.32*cos($a[0]*M_PI/180);$f=fn($t)=>[($t[1]-$a[1])*$k,($t[0]-$a[0])*110.57];

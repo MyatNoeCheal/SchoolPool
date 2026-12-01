@@ -1,5 +1,5 @@
 <?php
-/* Shared school rides: homes, children's times, groups, agreement, cost share, daily confirmations. */
+/* Shared school rides: homes, children's times, groups, join requests, agreement, cost share, daily confirmations. */
 require 'lib.php';
 $in = json_decode(file_get_contents('php://input'), true) ?: [];
 $a = $_GET['a'] ?? '';
@@ -12,6 +12,7 @@ function kidSql($where) {
 }
 function kidFor($id) { return q(kidSql('st.id=?'), [$id])->fetch(); }
 function kidsInGroup($gid) { return q(kidSql('st.id IN (SELECT student_id FROM group_members WHERE group_id=?)'), [$gid])->fetchAll(); }
+function kidReady($k) { return $k && $k['home_lat'] && $k['school_start'] && $k['pickup_time']; }
 function myStudent($id, $uid) { $s = q('SELECT id FROM students WHERE id=? AND parent_id=?', [$id, $uid])->fetch(); if (!$s) out(['error' => 'That child is not on your account.'], 404); return $s; }
 function homeOf($uid) { return q('SELECT home_lat,home_lng FROM users WHERE id=?', [$uid])->fetch(); }
 function todayRota($gid) { return q('SELECT r.driver_id,u.name driver FROM group_rota r LEFT JOIN users u ON u.id=r.driver_id WHERE r.group_id=? AND r.day=CURDATE()', [$gid])->fetch() ?: ['driver_id' => null, 'driver' => null]; }
@@ -19,6 +20,8 @@ function todayTrip($gid) { return q('SELECT * FROM group_trips WHERE group_id=? 
 function isMember($gid, $uid) { return (bool)q('SELECT 1 FROM group_members WHERE group_id=? AND parent_id=?', [$gid, $uid])->fetch(); }
 function groupRow($gid) { return q('SELECT * FROM sharing_groups WHERE id=?', [$gid])->fetch(); }
 function groupMemberParents($gid) { return array_map('intval', array_column(q('SELECT DISTINCT parent_id FROM group_members WHERE group_id=?', [$gid])->fetchAll(), 'parent_id')); }
+function inOpenGroup($sid) { return (bool)q('SELECT 1 FROM group_members gm JOIN sharing_groups g ON g.id=gm.group_id WHERE gm.student_id=? AND g.status<>"closed"', [$sid])->fetch(); }
+function userName($uid) { return (string)q('SELECT name FROM users WHERE id=?', [$uid])->fetchColumn(); }
 // Drivers for the rota: the creator first, then families who volunteered (in id order)
 function drivingPool($gid) {
   $ids = array_map('intval', array_column(q('SELECT parent_id FROM group_drivers WHERE group_id=? ORDER BY parent_id', [$gid])->fetchAll(), 'parent_id'));
@@ -27,6 +30,15 @@ function drivingPool($gid) {
 }
 function notify($uids, $text) {
   foreach (array_unique(array_map('intval', $uids)) as $uid) if ($uid) q('INSERT INTO notifications(user_id,text) VALUES(?,?)', [$uid, substr($text, 0, 200)]);
+}
+// When every child in a forming group has accepted, the agreement starts.
+function activateIfReady($gid) {
+  $g = groupRow($gid);
+  if (!$g || $g['status'] !== 'forming') return false;
+  if (q('SELECT 1 FROM group_members WHERE group_id=? AND accepted=0', [$gid])->fetch()) return false;
+  q("UPDATE sharing_groups SET status='active',start_date=CURDATE() WHERE id=?", [$gid]);
+  notify(groupMemberParents($gid), 'Your shared school ride is now active. Open Shared rides to see the driver rota.');
+  return true;
 }
 // Next 20 school days (Mon-Fri) for an active group, taking turns through the driver pool. Existing days are kept.
 function ensureRota($gid) {
@@ -44,19 +56,15 @@ function ensureRota($gid) {
   }
 }
 
-// Estimate the car's route: pick children up nearest-first from the driver's home, then drop each school in start order.
-// Road distance is straight-line x1.3 and average speed 20 km/h (estimates, not live traffic).
+// Real road route from OSRM (longitude,latitude order). Returns null if the service cannot be reached.
 function osrmRoute($pts) {
-  // OSRM expects longitude,latitude. Keep this server-side so browser clients
-  // do not need to know the routing endpoint.
-  if (count($pts) < 2) return null;
+  if (count($pts) < 2 || !function_exists('curl_init')) return null;
   $coords = [];
   foreach ($pts as $p) {
     $coords[] = rawurlencode(number_format((float)$p[1], 6, '.', '') . ',' . number_format((float)$p[0], 6, '.', ''));
   }
   $url = 'https://router.project-osrm.org/route/v1/driving/' . implode(';', $coords)
        . '?overview=false&steps=false&annotations=false';
-
   $ch = curl_init($url);
   curl_setopt_array($ch, [
     CURLOPT_RETURNTRANSFER => true,
@@ -68,11 +76,9 @@ function osrmRoute($pts) {
   $body = curl_exec($ch);
   $http = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
   curl_close($ch);
-
   if (!$body || $http !== 200) return null;
   $j = json_decode($body, true);
   if (!is_array($j) || ($j['code'] ?? '') !== 'Ok' || empty($j['routes'][0])) return null;
-
   $route = $j['routes'][0];
   return [
     'distance_km' => ((float)$route['distance']) / 1000,
@@ -81,14 +87,13 @@ function osrmRoute($pts) {
   ];
 }
 
-// Uses the real road network when the routing service is available.
-// If it is temporarily unavailable, the old local estimate is used as a safe fallback.
+// Pick children up nearest-first from the driver's home, then drop each school in start order.
+// Uses real road times when OSRM is reachable; otherwise straight-line x1.3 at 20 km/h.
 function scheduleCheck($home, $kids, $depart) {
   $kmPerMin = 20 / 60;
   $warn = []; $eta = [];
 
-  // Build a practical pickup order: nearest child first, then school order.
-  $t = $depart; $pos = $home; $left = array_values($kids); $pickupOrder = [];
+  $pos = $home; $left = array_values($kids); $pickupOrder = [];
   while ($left) {
     $best = 0; $bd = INF;
     foreach ($left as $i => $k) {
@@ -115,53 +120,30 @@ function scheduleCheck($home, $kids, $depart) {
   foreach ($schoolOrder as $k) $routePts[] = [(float)$k['school_lat'], (float)$k['school_lng']];
 
   $road = osrmRoute($routePts);
-  $usingRoad = $road !== null;
-
-  // OSRM returns one leg per pair of supplied coordinates.
-  // We add a small 3-minute pickup dwell time after each child.
-  if ($usingRoad) {
-    $t = $depart;
-    $leg = 0;
-
+  if ($road !== null) {
+    $t = $depart; $leg = 0;
+    $legMin = function ($leg) use ($road) {
+      $s = (float)($road['legs'][$leg]['duration'] ?? 0);
+      if (!$s && isset($road['legs'][$leg]['distance'])) $s = ((float)$road['legs'][$leg]['distance'] / 1000) / 20 * 3600;
+      return $s / 60;
+    };
     foreach ($pickupOrder as $k) {
-      $seconds = (float)($road['legs'][$leg]['duration'] ?? 0);
-      if (!$seconds && isset($road['legs'][$leg]['distance'])) {
-        $seconds = ((float)$road['legs'][$leg]['distance'] / 1000) / 20 * 3600;
-      }
-      $t += $seconds / 60 + 3;
+      $t += $legMin($leg++) + 3;
       $eta[$k['id']] = hhmm($t);
       if ($t > mins($k['pickup_time']) + 5)
         $warn[] = $k['name'] . ' would be picked up at ' . hhmm($t) . ', later than the set pickup time.';
-      $leg++;
     }
-
     foreach ($schoolOrder as $k) {
-      $seconds = (float)($road['legs'][$leg]['duration'] ?? 0);
-      if (!$seconds && isset($road['legs'][$leg]['distance'])) {
-        $seconds = ((float)$road['legs'][$leg]['distance'] / 1000) / 20 * 3600;
-      }
-      $t += $seconds / 60;
+      $t += $legMin($leg++);
       foreach ($kids as $c) {
         if ($c['school_id'] == $k['school_id'] && $t > mins($c['school_start']) - 10)
           $warn[] = $c['name'] . ' would reach ' . $c['school_name'] . ' at ' . hhmm($t) . ', too late for the start.';
       }
-      $leg++;
     }
-
-    return [
-      'ok' => !$warn,
-      'warnings' => array_values(array_unique($warn)),
-      'eta' => $eta,
-      'route' => [
-        'source' => 'road',
-        'distance_km' => round($road['distance_km'], 2),
-        'duration_min' => round($road['duration_min'])
-      ]
-    ];
+    return ['ok' => !$warn, 'warnings' => array_values(array_unique($warn)), 'eta' => $eta,
+      'route' => ['source' => 'road', 'distance_km' => round($road['distance_km'], 2), 'duration_min' => round($road['duration_min'])]];
   }
 
-  // Offline/fallback calculation: preserves the existing demo behaviour if OSRM
-  // cannot be reached from the local PHP server.
   $t = $depart; $pos = $home;
   foreach ($pickupOrder as $k) {
     $d = hav($pos[0], $pos[1], (float)$k['home_lat'], (float)$k['home_lng']);
@@ -179,13 +161,30 @@ function scheduleCheck($home, $kids, $depart) {
         $warn[] = $c['name'] . ' would reach ' . $c['school_name'] . ' at ' . hhmm($t) . ', too late for the start.';
     }
   }
+  return ['ok' => !$warn, 'warnings' => array_values(array_unique($warn)), 'eta' => $eta,
+    'route' => ['source' => 'estimate', 'distance_km' => null, 'duration_min' => null]];
+}
 
-  return [
-    'ok' => !$warn,
-    'warnings' => array_values(array_unique($warn)),
-    'eta' => $eta,
-    'route' => ['source' => 'estimate', 'distance_km' => null, 'duration_min' => null]
-  ];
+// One family car as other parents see it. No addresses: only the driver's name and the distance from your home.
+function rideSummary($g, $uid, $me) {
+  $mem = kidsInGroup($g['id']);
+  $left = (int)$g['seats'] - count($mem);
+  $mine = in_array((int)$uid, array_map('intval', array_column($mem, 'parent_id')));
+  $myHome = homeOf($uid); $dh = homeOf($g['driver_id']);
+  $km = ($myHome && $myHome['home_lat'] && $dh && $dh['home_lat'])
+    ? round(hav((float)$myHome['home_lat'], (float)$myHome['home_lng'], (float)$dh['home_lat'], (float)$dh['home_lng']), 1) : null;
+  $fits = null; $warn = [];
+  if (!$mine && $left > 0 && kidReady($me) && $dh && $dh['home_lat']) {
+    $chk = scheduleCheck([(float)$dh['home_lat'], (float)$dh['home_lng']], array_merge($mem, [$me]), mins($g['depart_time']));
+    $fits = $chk['ok']; $warn = $chk['warnings'];
+  }
+  $request = $me ? (q("SELECT status FROM join_requests WHERE group_id=? AND student_id=? ORDER BY id DESC LIMIT 1", [$g['id'], $me['id']])->fetchColumn() ?: null) : null;
+  return ['group_id' => (int)$g['id'], 'status' => $g['status'], 'driver' => userName($g['driver_id']),
+    'verified' => isVerified($g['driver_id'], 'driver'), 'depart' => substr($g['depart_time'], 0, 5),
+    'children' => count($mem), 'seats_left' => $left, 'monthly_cost' => (float)$g['monthly_cost'],
+    'cost_per_child_after' => round($g['monthly_cost'] / (count($mem) + 1), 2),
+    'schools' => array_values(array_unique(array_column($mem, 'school_name'))),
+    'km' => $km, 'mine' => $mine, 'fits' => $fits, 'warnings' => $warn, 'request' => $request];
 }
 
 try { switch ($a) {
@@ -222,39 +221,59 @@ case 'partners': {
   $u = need();
   $s = myStudent((int)req('student_id', $in), $u['id']);
   $me = kidFor($s['id']);
-  if (!$me['home_lat'] || !$me['school_start'] || !$me['pickup_time']) out(['error' => 'Save your home location and this child\'s times first.'], 422);
+  if (!kidReady($me)) out(['error' => 'Save your home location and this child\'s times first.'], 422);
   $rows = q(kidSql('st.status="approved" AND st.parent_id<>? AND u.home_lat IS NOT NULL AND st.school_start IS NOT NULL AND st.pickup_time IS NOT NULL'), [$u['id']])->fetchAll();
-  $out = [];
+  $res = [];
   foreach ($rows as $r) {
+    if (inOpenGroup($r['id'])) continue;
     $d = hav((float)$me['home_lat'], (float)$me['home_lng'], (float)$r['home_lat'], (float)$r['home_lng']);
     $gap = abs(mins($me['school_start']) - mins($r['school_start']));
-    if ($d <= 3 && $gap <= 60) $out[] = ['id' => $r['id'], 'name' => $r['name'], 'school' => $r['school_name'], 'km' => round($d, 2), 'start' => substr($r['school_start'], 0, 5)];
+    if ($d <= 3 && $gap <= 60) $res[] = ['id' => $r['id'], 'name' => $r['name'], 'school' => $r['school_name'], 'km' => round($d, 2), 'start' => substr($r['school_start'], 0, 5)];
   }
-  usort($out, fn($x, $y) => $x['km'] <=> $y['km']);
-  out($out);
+  usort($res, fn($x, $y) => $x['km'] <=> $y['km']);
+  out($res);
 }
 
+// Groups with a free seat (forming or already running) that this child could ask to join.
 case 'groups_open': {
   $u = need();
   $sid = (int)req('student_id', $in);
   myStudent($sid, $u['id']);
   $me = kidFor($sid);
   $res = [];
-  foreach (q("SELECT * FROM sharing_groups WHERE status='forming'")->fetchAll() as $g) {
-    $mem = kidsInGroup($g['id']);
-    if (count($mem) >= (int)$g['seats']) continue;
-    if (in_array($sid, array_column($mem, 'id'))) continue;
-    $h = homeOf($g['driver_id']);
-    $chk = scheduleCheck([(float)$h['home_lat'], (float)$h['home_lng']], array_merge($mem, [$me]), mins($g['depart_time']));
-    $res[] = ['group_id' => $g['id'], 'driver' => q('SELECT name FROM users WHERE id=?', [$g['driver_id']])->fetchColumn(),
-      'members' => count($mem), 'seats_left' => (int)$g['seats'] - count($mem),
-      'cost_per_child_after' => round($g['monthly_cost'] / (count($mem) + 1), 2),
-      'fits' => $chk['ok'], 'warnings' => $chk['warnings']];
+  foreach (q("SELECT * FROM sharing_groups WHERE status IN ('forming','active')")->fetchAll() as $g) {
+    $r = rideSummary($g, $u['id'], $me);
+    if ($r['mine'] || $r['seats_left'] < 1) continue;
+    $res[] = $r;
   }
+  usort($res, fn($x, $y) => ($x['km'] ?? 999) <=> ($y['km'] ?? 999));
   out($res);
 }
 
-// Starting a group: the creator must be a verified driver-parent with a home saved, and must include one of their own children.
+// School search: every family car with a child at this school, so parents can find each other.
+case 'school_rides': {
+  $u = need();
+  $school = (int)req('school_id', $in);
+  $sc = q('SELECT id,name FROM schools WHERE id=?', [$school])->fetch();
+  if (!$sc) out(['error' => 'School not found.'], 404);
+  $myKids = q(kidSql('st.parent_id=? AND st.status="approved" AND st.school_id=?'), [$u['id'], $school])->fetchAll();
+  $me = null;
+  foreach ($myKids as $k) if ((int)$k['id'] === (int)($in['student_id'] ?? 0)) $me = $k;
+  if (!$me && $myKids) $me = $myKids[0];
+  $rides = [];
+  foreach (q("SELECT * FROM sharing_groups WHERE status IN ('forming','active') ORDER BY id DESC LIMIT 30")->fetchAll() as $g) {
+    $schoolIds = array_map('intval', array_column(kidsInGroup($g['id']), 'school_id'));
+    if (!in_array($school, $schoolIds, true)) continue;
+    $rides[] = rideSummary($g, $u['id'], $me);
+  }
+  usort($rides, fn($x, $y) => ($x['km'] ?? 999) <=> ($y['km'] ?? 999));
+  out(['school' => $sc,
+    'children' => array_map(fn($k) => ['id' => (int)$k['id'], 'name' => $k['name'], 'ready' => (bool)kidReady($k), 'in_group' => inOpenGroup($k['id'])], $myKids),
+    'student_id' => $me ? (int)$me['id'] : null, 'verified' => isVerified($u['id'], 'rider'), 'rides' => $rides]);
+}
+
+// Starting a group: the creator must be a parent with an approved licence and vehicle, a saved home,
+// and one of their own children in the car.
 case 'group_create': {
   $u = need();
   $ids = array_values(array_unique(array_map('intval', $in['student_ids'] ?? [])));
@@ -265,14 +284,15 @@ case 'group_create': {
   $home = homeOf($u['id']);
   if (!$home['home_lat']) out(['error' => 'Save your home location first.'], 422);
   $veh = q('SELECT seats FROM vehicles WHERE user_id=?', [$u['id']])->fetch();
+  if (!$veh) out(['error' => 'Add your vehicle details in Verification first.'], 422);
   $seats = (int)$veh['seats'] - 1;
+  if ($seats < 1) out(['error' => 'Your vehicle needs at least one seat besides the driver.'], 422);
   $kids = []; $own = false;
   foreach ($ids as $id) {
     $k = kidFor($id);
-    if (!$k || $k['status'] !== 'approved' || !$k['home_lat'] || !$k['school_start'] || !$k['pickup_time'])
+    if (!$k || $k['status'] !== 'approved' || !kidReady($k))
       out(['error' => 'Every child needs approved status, a home location and times.'], 422);
-    if (q('SELECT 1 FROM group_members gm JOIN sharing_groups g ON g.id=gm.group_id WHERE gm.student_id=? AND g.status<>"closed"', [$id])->fetch())
-      out(['error' => $k['name'] . ' is already in a group.'], 409);
+    if (inOpenGroup($id)) out(['error' => $k['name'] . ' is already in a group.'], 409);
     if ($k['parent_id'] == $u['id']) $own = true;
     $kids[] = $k;
   }
@@ -293,37 +313,86 @@ case 'group_create': {
   out(['group_id' => $gid, 'eta' => $chk['eta']]);
 }
 
+// Ask to join a car. The driving parent approves or declines; nothing changes for the group until then.
 case 'group_join': {
   $u = need();
   if (!isVerified($u['id'], 'rider')) out(['error' => 'Verify your phone and ID first.'], 403);
   $gid = (int)req('group_id', $in); $sid = (int)req('student_id', $in);
   myStudent($sid, $u['id']);
-  $g = q('SELECT * FROM sharing_groups WHERE id=?', [$gid])->fetch();
-  if (!$g || $g['status'] !== 'forming') out(['error' => 'This group is not taking new children.'], 409);
+  $g = groupRow($gid);
+  if (!$g || !in_array($g['status'], ['forming', 'active'])) out(['error' => 'This car is not taking new children.'], 409);
   $mem = kidsInGroup($gid);
   if (count($mem) >= (int)$g['seats']) out(['error' => 'This car is full.'], 409);
   $me = kidFor($sid);
-  if (!$me['home_lat'] || !$me['school_start'] || !$me['pickup_time']) out(['error' => 'Set this child\'s home location and times first.'], 422);
-  if (q('SELECT 1 FROM group_members gm JOIN sharing_groups sg ON sg.id=gm.group_id WHERE gm.student_id=? AND sg.status<>"closed"', [$sid])->fetch())
-    out(['error' => 'This child is already in a group.'], 409);
+  if ($me['status'] !== 'approved') out(['error' => 'This child is still waiting for school approval.'], 403);
+  if (!kidReady($me)) out(['error' => 'Set your home location and this child\'s times first.'], 422);
+  if (inOpenGroup($sid)) out(['error' => 'This child is already in a group.'], 409);
+  if (q("SELECT 1 FROM join_requests WHERE group_id=? AND student_id=? AND status='pending'", [$gid, $sid])->fetch())
+    out(['error' => 'You already asked to join this car. Wait for the driver to reply.'], 409);
   $h = homeOf($g['driver_id']);
   $chk = scheduleCheck([(float)$h['home_lat'], (float)$h['home_lng']], array_merge($mem, [$me]), mins($g['depart_time']));
   if (!$chk['ok']) out(['error' => implode(' ', $chk['warnings'])], 422);
-  q('INSERT INTO group_members(group_id,student_id,parent_id) VALUES(?,?,?)', [$gid, $sid, $u['id']]);
-  notify([$g['driver_id']], 'A family asked to join your group with ' . $me['name'] . '. Check Shared rides.');
+  q('INSERT INTO join_requests(group_id,student_id,parent_id,message) VALUES(?,?,?,?)', [$gid, $sid, $u['id'], substr(trim((string)($in['message'] ?? '')), 0, 300)]);
+  notify([$g['driver_id']], userName($u['id']) . ' asked to join your shared ride with ' . $me['name'] . '. Open Shared rides to reply.');
+  out(['ok' => 1]);
+}
+
+// Driving parent answers a join request.
+case 'join_decide': {
+  $u = need();
+  $rid = (int)req('request_id', $in);
+  $approve = ($in['decision'] ?? '') === 'approve';
+  $r = q('SELECT jr.*,g.driver_id,g.status gstatus,g.seats,g.monthly_cost FROM join_requests jr JOIN sharing_groups g ON g.id=jr.group_id WHERE jr.id=?', [$rid])->fetch();
+  if (!$r || (int)$r['driver_id'] !== (int)$u['id']) out(['error' => 'Only the driver of this car can answer requests.'], 403);
+  if ($r['status'] !== 'pending') out(['error' => 'This request was already answered.'], 409);
+  $child = q('SELECT name FROM students WHERE id=?', [$r['student_id']])->fetchColumn();
+  if (!$approve) {
+    q("UPDATE join_requests SET status='declined' WHERE id=?", [$rid]);
+    notify([$r['parent_id']], "The driver could not take $child in their car. You can search your school for other cars.");
+    out(['ok' => 1]);
+  }
+  if ($r['gstatus'] === 'closed') out(['error' => 'This group is closed.'], 409);
+  $gid = (int)$r['group_id'];
+  $pdo->beginTransaction();
+  q('SELECT id FROM sharing_groups WHERE id=? FOR UPDATE', [$gid]);
+  if (count(kidsInGroup($gid)) >= (int)$r['seats']) { $pdo->rollBack(); out(['error' => 'The car is full now.'], 409); }
+  if (inOpenGroup($r['student_id'])) {
+    q("UPDATE join_requests SET status='cancelled' WHERE id=?", [$rid]); $pdo->commit();
+    out(['error' => "$child has already joined another car."], 409);
+  }
+  q("UPDATE join_requests SET status='approved' WHERE id=?", [$rid]);
+  // The requesting family agreed to the per-child cost when it asked, so the child joins as accepted.
+  q('INSERT INTO group_members(group_id,student_id,parent_id,accepted,accepted_at) VALUES(?,?,?,1,NOW())', [$gid, $r['student_id'], $r['parent_id']]);
+  q("UPDATE join_requests SET status='cancelled' WHERE student_id=? AND status='pending'", [$r['student_id']]);
+  $pdo->commit();
+  $per = round($r['monthly_cost'] / max(1, count(kidsInGroup($gid))));
+  notify([$r['parent_id']], "$child is in the car. Open Shared rides to see the group.");
+  notify(array_diff(groupMemberParents($gid), [(int)$r['parent_id'], (int)$u['id']]), "$child joined your shared ride. The cost is now " . number_format($per) . ' kyat per child per month.');
+  if (!activateIfReady($gid)) ensureRota($gid);
+  out(['ok' => 1]);
+}
+
+case 'my_requests': {
+  $u = need();
+  out(q("SELECT jr.id,jr.status,jr.created,st.name child,d.name driver FROM join_requests jr JOIN students st ON st.id=jr.student_id JOIN sharing_groups g ON g.id=jr.group_id JOIN users d ON d.id=g.driver_id WHERE jr.parent_id=? AND jr.status='pending' ORDER BY jr.id DESC", [$u['id']])->fetchAll());
+}
+
+case 'join_cancel': {
+  $u = need();
+  q("UPDATE join_requests SET status='cancelled' WHERE id=? AND parent_id=? AND status='pending'", [(int)req('request_id', $in), $u['id']]);
   out(['ok' => 1]);
 }
 
 // Each family accepts for its own children. When every child has accepted, the agreement starts.
 case 'group_accept': {
   $u = need();
+  if (!isVerified($u['id'], 'rider')) out(['error' => 'Verify your phone and ID before accepting.'], 403);
   $gid = (int)req('group_id', $in);
-  $g = q('SELECT status FROM sharing_groups WHERE id=?', [$gid])->fetch();
+  $g = groupRow($gid);
   if (!$g || $g['status'] !== 'forming') out(['error' => 'Nothing to accept in this group.'], 409);
   $n = q('UPDATE group_members SET accepted=1,accepted_at=NOW() WHERE group_id=? AND parent_id=?', [$gid, $u['id']])->rowCount();
-  if (!$n) out(['error' => 'You have no child in this group.'], 404);
-  if (!q('SELECT 1 FROM group_members WHERE group_id=? AND accepted=0', [$gid])->fetch())
-    { q("UPDATE sharing_groups SET status='active',start_date=CURDATE() WHERE id=?", [$gid]); notify(groupMemberParents($gid), 'Your shared school ride is now active. Open Shared rides to see the driver rota.'); }
+  if (!$n && !isMember($gid, $u['id'])) out(['error' => 'You have no child in this group.'], 404);
+  activateIfReady($gid);
   out(['ok' => 1]);
 }
 
@@ -332,7 +401,7 @@ case 'group_leave': {
   $u = need();
   $gid = (int)req('group_id', $in); $sid = (int)req('student_id', $in);
   myStudent($sid, $u['id']);
-  $g = q('SELECT * FROM sharing_groups WHERE id=?', [$gid])->fetch();
+  $g = groupRow($gid);
   if (!$g) out(['error' => 'Group not found.'], 404);
   if ($g['status'] === 'active' && $g['start_date']) {
     $until = date('Y-m-d', strtotime($g['start_date'] . ' +1 month'));
@@ -340,6 +409,7 @@ case 'group_leave': {
   }
   q('DELETE FROM group_members WHERE group_id=? AND student_id=?', [$gid, $sid]);
   if (!q('SELECT 1 FROM group_members WHERE group_id=?', [$gid])->fetch()) q("UPDATE sharing_groups SET status='closed' WHERE id=?", [$gid]);
+  else notify(array_diff(groupMemberParents($gid), [(int)$u['id']]), 'A child left your shared ride. The cost per child has changed.');
   out(['ok' => 1]);
 }
 
@@ -371,9 +441,15 @@ case 'my_groups': {
     $kids = kidsInGroup($g['id']);
     $per = round($g['monthly_cost'] / max(1, count($kids)), 2);
     $mineCount = count(array_filter($kids, fn($k) => $k['parent_id'] == $u['id']));
+    $isDriver = (int)$g['driver_id'] === (int)$u['id'];
     $gs[$i]['per_child'] = $per;
     $gs[$i]['my_share'] = round($per * $mineCount, 2);
-    $gs[$i]['driver'] = q('SELECT name FROM users WHERE id=?', [$g['driver_id']])->fetchColumn();
+    $gs[$i]['driver'] = userName($g['driver_id']);
+    $gs[$i]['is_driver'] = $isDriver;
+    $gs[$i]['seats_left'] = (int)$g['seats'] - count($kids);
+    $gs[$i]['requests'] = $isDriver
+      ? q("SELECT jr.id,jr.message,jr.created,st.name child,sc.name school,p.name parent FROM join_requests jr JOIN students st ON st.id=jr.student_id JOIN schools sc ON sc.id=st.school_id JOIN users p ON p.id=jr.parent_id WHERE jr.group_id=? AND jr.status='pending' ORDER BY jr.id", [$g['id']])->fetchAll()
+      : [];
     $gs[$i]['members'] = [];
     foreach ($kids as $k) {
       $acc = q('SELECT accepted FROM group_members WHERE group_id=? AND student_id=?', [$g['id'], $k['id']])->fetchColumn();
@@ -443,7 +519,7 @@ case 'today': {
     else $label = 'waiting';
     $members[] = ['id' => $k['id'], 'name' => $k['name'], 'mine' => $k['parent_id'] == $u['id'], 'status' => $label, 'late_min' => $s['late_min'] ?? null];
   }
-  $rota = q('SELECT r.driver_id,u.name driver FROM group_rota r LEFT JOIN users u ON u.id=r.driver_id WHERE r.group_id=? AND r.day=CURDATE()', [$gid])->fetch() ?: ['driver_id' => null, 'driver' => null];
+  $rota = todayRota($gid);
   if ($missing > 0 && $rota['driver_id']) {
     $sent = q("SELECT 1 FROM notifications WHERE user_id=? AND text LIKE 'Not confirmed yet%' AND DATE(created)=CURDATE()", [$rota['driver_id']])->fetch();
     if (!$sent) notify([(int)$rota['driver_id']], "Not confirmed yet today: $missing child(ren). Check with the families before 07:00.");
@@ -454,6 +530,20 @@ case 'today': {
 case 'notifs': {
   $u = need();
   out(q('SELECT id,text,created,read_at FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 20', [$u['id']])->fetchAll());
+}
+
+case 'group_messages': {
+  $u = need(); $gid = (int)req('group_id', $in);
+  if (!isMember($gid, $u['id'])) out(['error' => 'You are not part of this shared ride.'], 403);
+  out(q('SELECT m.id,m.sender_id,m.message,m.created,u.name sender FROM group_messages m JOIN users u ON u.id=m.sender_id WHERE m.group_id=? ORDER BY m.id DESC LIMIT 100', [$gid])->fetchAll());
+}
+case 'group_message_send': {
+  $u = need(); $gid = (int)req('group_id', $in); $message = trim((string)req('message', $in));
+  if (!isMember($gid, $u['id'])) out(['error' => 'You are not part of this shared ride.'], 403);
+  if (mb_strlen($message) > 1000) out(['error' => 'Messages can be up to 1000 characters.'], 422);
+  q('INSERT INTO group_messages(group_id,sender_id,message) VALUES(?,?,?)', [$gid, $u['id'], $message]);
+  notify(array_values(array_diff(groupMemberParents($gid), [(int)$u['id']])), userName($u['id']) . ' sent a message in your shared ride.');
+  out(['ok' => 1]);
 }
 
 case 'notif_read': {
@@ -476,8 +566,7 @@ case 'trip_start': {
   out(['trip_id' => todayTrip($gid)['id']]);
 }
 
-// Driver's phone posts its position while the trip is running
-
+// Demo GPS: the route points (driver home, each pickup, each school) for presentations
 case 'trip_demo_points': {
   $u = need();
   $gid = (int)req('group_id', $in);
@@ -487,38 +576,16 @@ case 'trip_demo_points': {
   if ((int)$rota['driver_id'] !== (int)$u['id']) out(['error' => 'Only today\'s driver can use the demo GPS.'], 403);
   $home = homeOf($u['id']);
   if (!$home || $home['home_lat'] === null || $home['home_lng'] === null) out(['error' => 'Save your home location first.'], 422);
-  $points = [[
-    'label' => 'Driver home',
-    'lat' => (float)$home['home_lat'],
-    'lng' => (float)$home['home_lng']
-  ]];
-  foreach (kidsInGroup($gid) as $k) {
-    $points[] = [
-      'label' => $k['name'] . ' pickup',
-      'lat' => (float)$k['home_lat'],
-      'lng' => (float)$k['home_lng']
-    ];
-  }
+  $points = [['label' => 'Driver home', 'lat' => (float)$home['home_lat'], 'lng' => (float)$home['home_lng']]];
+  $kids = kidsInGroup($gid);
+  foreach ($kids as $k) $points[] = ['label' => $k['name'] . ' pickup', 'lat' => (float)$k['home_lat'], 'lng' => (float)$k['home_lng']];
   $schools = [];
-  foreach (kidsInGroup($gid) as $k) {
-    if (!isset($schools[$k['school_id']])) {
-      $schools[$k['school_id']] = [
-        'label' => $k['school_name'],
-        'lat' => (float)$k['school_lat'],
-        'lng' => (float)$k['school_lng']
-      ];
-    }
-  }
-  foreach ($schools as $school) {
-    $points[] = [
-      'label' => $school['label'] . ' drop-off',
-      'lat' => $school['lat'],
-      'lng' => $school['lng']
-    ];
-  }
+  foreach ($kids as $k) if (!isset($schools[$k['school_id']])) $schools[$k['school_id']] = ['label' => $k['school_name'] . ' drop-off', 'lat' => (float)$k['school_lat'], 'lng' => (float)$k['school_lng']];
+  foreach ($schools as $s) $points[] = $s;
   out(['points' => $points]);
 }
 
+// Driver's phone posts its position while the trip is running
 case 'trip_location': {
   $u = need();
   $gid = (int)req('group_id', $in);

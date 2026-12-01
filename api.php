@@ -5,7 +5,8 @@ $a=$_GET['a']??'';$pdo=$GLOBALS['pdo'];
 function req($k,$in){if(!isset($in[$k])||$in[$k]==='')out(['error'=>"Missing field: $k"],422);return $in[$k];}
 try{switch($a){
 case 'register':
- $e=trim($in['email']??'');$n=trim($in['name']??'');$p=$in['pass']??'';$r=in_array($in['role']??'',['rider','driver'])?$in['role']:'rider';
+ // Every family signs up as a parent. Driving is unlocked later by approved licence + vehicle.
+ $e=trim($in['email']??'');$n=trim($in['name']??'');$p=$in['pass']??'';$r='parent';
  if(!$n||!filter_var($e,FILTER_VALIDATE_EMAIL)||strlen($p)<8)out(['error'=>'Enter a name, a valid email and a password of 8+ characters.'],422);
  if(q('SELECT 1 FROM users WHERE email=?',[$e])->fetch())out(['error'=>'That email is already registered.'],409);
  q('INSERT INTO users(name,email,phone,pass,role) VALUES(?,?,?,?,?)',[$n,$e,trim($in['phone']??''),password_hash($p,PASSWORD_DEFAULT),$r]);
@@ -23,7 +24,9 @@ case 'schools':out(q('SELECT * FROM schools ORDER BY name')->fetchAll());
 
 // ---- verification layers ----
 case 'verif_list':$u=need();
- out(['layers'=>q('SELECT layer,detail,status FROM verifications WHERE user_id=?',[$u['id']])->fetchAll(),'verified'=>isVerified($u['id'],$u['role']==='driver'?'driver':'rider'),'vehicle'=>q('SELECT * FROM vehicles WHERE user_id=?',[$u['id']])->fetch()?:null]);
+ out(['layers'=>q('SELECT layer,detail,status FROM verifications WHERE user_id=?',[$u['id']])->fetchAll(),
+  'verified'=>isVerified($u['id'],'rider'),'can_drive'=>isVerified($u['id'],'driver'),
+  'vehicle'=>q('SELECT * FROM vehicles WHERE user_id=?',[$u['id']])->fetch()?:null]);
 case 'verif_submit':$u=need();$l=req('layer',$in);$d=trim(req('detail',$in));
  if(!in_array($l,['phone','id','license','vehicle']))out(['error'=>'Unknown layer'],422);
  q("INSERT INTO verifications(user_id,layer,detail,status) VALUES(?,?,?,'pending') ON DUPLICATE KEY UPDATE detail=VALUES(detail),status='pending'",[$u['id'],$l,substr($d,0,200)]);out(['ok'=>1]);
@@ -63,19 +66,30 @@ case 'admin_review':need('admin');$st=in_array($in['status']??'',['approved','re
  $t=['verif'=>'verifications','student'=>'students','report'=>'reports'][$in['kind']??'']??out(['error'=>'bad kind'],422);
  if($t==='verifications'&&$st==='approved'){$v=q('SELECT expires FROM verifications WHERE id=?',[(int)$in['id']])->fetch();
   if($v&&$v['expires']!==null&&$v['expires']<date('Y-m-d'))out(['error'=>'This document has already expired. Ask for a current one.'],422);}
+ if($t==='verifications'){
+  $v=q('SELECT user_id,layer FROM verifications WHERE id=?',[(int)$in['id']])->fetch();
+  if(!$v)out(['error'=>'Verification record not found.'],404);
+  q("UPDATE verifications SET status=? WHERE id=?",[$st,(int)$in['id']]);
+  $label=ucfirst($v['layer']);
+  $text=$st==='approved' ? "$label verification approved. You can view your updated status in Verification." : "$label verification was not approved. Please review it and submit again.";
+  q('INSERT INTO notifications(user_id,text) VALUES(?,?)',[(int)$v['user_id'],$text]);
+  out(['ok'=>1]);
+ }
  q("UPDATE $t SET status=? WHERE id=?",[$st,(int)$in['id']]);out(['ok'=>1]);
 
-// ---- rider: students ----
+// ---- parent: students ----
 case 'student_add':$u=need('rider');
  $sch=(int)req('school_id',$in);$no=trim(req('school_no',$in));$nm=trim(req('name',$in));
  $m=q('SELECT 1 FROM school_roster WHERE school_id=? AND enrol_no=? AND LOWER(student_name)=LOWER(?)',[$sch,$no,$nm])->fetch();
  q('INSERT INTO students(parent_id,name,grade,school_id,school_no,status,roster_match) VALUES(?,?,?,?,?,?,?)',[$u['id'],$nm,$in['grade']??'',$sch,$no,$m?'approved':'pending',$m?1:0]);out(['ok'=>1,'auto_approved'=>(bool)$m]);
 case 'students':$u=need('rider');out(q('SELECT s.*,sc.name school,sc.lat,sc.lng FROM students s JOIN schools sc ON sc.id=s.school_id WHERE parent_id=?',[$u['id']])->fetchAll());
 
-// ---- driver ----
+// ---- driving parent ----
 case 'vehicle_save':$u=need('driver');
+ $seats=(int)($in['seats']??0);if($seats<2)out(['error'=>'Enter the total number of seats, including the driver.'],422);
+ if(trim($in['plate']??'')==='')out(['error'=>'Enter the number plate.'],422);
  q('INSERT INTO vehicles(user_id,make,model,plate,color,year,seats) VALUES(?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE make=VALUES(make),model=VALUES(model),plate=VALUES(plate),color=VALUES(color),year=VALUES(year),seats=VALUES(seats)',
- [$u['id'],$in['make'],$in['model'],strtoupper($in['plate']),$in['color'],(int)$in['year'],max(2,(int)$in['seats'])]);out(['ok'=>1]);
+ [$u['id'],$in['make']??'',$in['model']??'',strtoupper(trim($in['plate'])),$in['color']??'',(int)($in['year']??0),$seats]);out(['ok'=>1]);
 case 'schedule_save':$u=need('driver');
  if(!isVerified($u['id'],'driver'))out(['error'=>'Complete all four verification layers (phone, ID, licence, vehicle) before publishing.'],403);
  $v=q('SELECT seats FROM vehicles WHERE user_id=?',[$u['id']])->fetch();if(!$v)out(['error'=>'Add your vehicle first.'],422);
@@ -117,7 +131,7 @@ case 'search':need();
   $res[]=['id'=>$s['id'],'driver_id'=>$s['driver_id'],'driver'=>$s['driver'],'school'=>$s['school'],'depart'=>substr($s['depart_time'],0,5),'days'=>$s['days'],'price'=>$s['monthly_price'],'seats_left'=>$left,'commit_months'=>$s['commit_months'],'score'=>$score,'why'=>$why,'verified'=>isVerified($s['driver_id'],'driver'),'rating'=>$r,'route'=>$pts,'stops'=>$stops];}
  usort($res,fn($x,$y)=>$y['score']<=>$x['score']);out($res);
 case 'driver_profile':need();$id=(int)req('id',$in);
- $d=q('SELECT id,name,created FROM users WHERE id=? AND role="driver"',[$id])->fetch();if(!$d)out(['error'=>'Not found'],404);
+ $d=q('SELECT id,name,created FROM users WHERE id=? AND role="parent"',[$id])->fetch();if(!$d)out(['error'=>'Not found'],404);
  $days=q('SELECT days FROM schedules WHERE driver_id=? AND active=1',[$id])->fetchAll();$perWeek=0;foreach($days as $x)$perWeek+=count(explode(',',$x['days']));
  $done=(int)q("SELECT COUNT(*) FROM trips t JOIN schedules s ON s.id=t.schedule_id WHERE s.driver_id=? AND t.status='completed' AND t.trip_date>=CURDATE()-INTERVAL 30 DAY",[$id])->fetchColumn();
  $exp=max(1,round($perWeek*30/7));
@@ -157,13 +171,13 @@ case 'trip_start':$u=need('driver');$sid=(int)req('schedule_id',$in);
  if(!q('SELECT 1 FROM schedules WHERE id=? AND driver_id=?',[$sid,$u['id']])->fetch())out(['error'=>'Not your schedule'],403);
  q('INSERT IGNORE INTO trips(schedule_id,trip_date) VALUES(?,CURDATE())',[$sid]);out(['trip_id'=>q('SELECT id FROM trips WHERE schedule_id=? AND trip_date=CURDATE()',[$sid])->fetchColumn()]);
 case 'trip_end':$u=need('driver');q("UPDATE trips t JOIN schedules s ON s.id=t.schedule_id SET t.status='completed' WHERE t.id=? AND s.driver_id=?",[(int)$in['trip_id'],$u['id']]);out(['ok'=>1]);
-case 'loc':$u=need();$tid=(int)req('trip_id',$in);$src=$in['source']==='child'?'child':'driver';
+case 'loc':$u=need();$tid=(int)req('trip_id',$in);$src=($in['source']??'')==='child'?'child':'driver';
  $ok=$src==='driver'?q('SELECT 1 FROM trips t JOIN schedules s ON s.id=t.schedule_id WHERE t.id=? AND s.driver_id=?',[$tid,$u['id']])->fetch()
   :q('SELECT 1 FROM trips t JOIN bookings b ON b.schedule_id=t.schedule_id WHERE t.id=? AND b.parent_id=? AND b.status="active"',[$tid,$u['id']])->fetch();
  if(!$ok)out(['error'=>'Not allowed to post location for this trip'],403);
  $la=(float)$in['lat'];$ln=(float)$in['lng'];if(abs($la)>90||abs($ln)>180)out(['error'=>'Bad coordinates'],422);
  q('INSERT INTO locations(trip_id,source,lat,lng,acc) VALUES(?,?,?,?,?)',[$tid,$src,$la,$ln,isset($in['acc'])?(float)$in['acc']:null]);out(['ok'=>1]);
-case 'checkin':$u=need();$tid=(int)req('trip_id',$in);$kind=$in['kind'];if(!in_array($kind,['boarded','dropped','checkpoint']))out(['error'=>'bad kind'],422);
+case 'checkin':$u=need();$tid=(int)req('trip_id',$in);$kind=$in['kind']??'';if(!in_array($kind,['boarded','dropped','checkpoint']))out(['error'=>'bad kind'],422);
  $t=q('SELECT t.id,s.driver_id,t.schedule_id FROM trips t JOIN schedules s ON s.id=t.schedule_id WHERE t.id=?',[$tid])->fetch();
  if(!$t)out(['error'=>'Trip not found'],404);
  if($t['driver_id']!=$u['id'])out(['error'=>'Only the driver can log check-ins.'],403);
