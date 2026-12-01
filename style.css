@@ -270,3 +270,84 @@ header h1{font-size:21px;margin:0;color:var(--ink)}
 .demo-gps-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .demo-gps-actions button{margin-top:10px}
 .demo-gps-note{margin-top:8px;color:var(--mute);font-size:12px}
+
+
+/* ===== SchoolPool parent-first landing refresh ===== */
+.landing-page{background:#f8f6f1;color:#202b28}
+.landing-page .site-head{height:78px;padding:0 6vw;background:rgba(248,246,241,.94);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-bottom:1px solid rgba(226,223,213,.85)}
+.landing-page .logo{display:flex;align-items:center;gap:10px;font:700 21px/1 var(--sans);letter-spacing:-.02em;color:var(--ink)}
+.logo-mark{width:32px;height:32px;border-radius:9px;display:grid;place-items:center;background:var(--brand);color:#fff;font:700 11px var(--sans);letter-spacing:.03em}
+.landing-page .site-head nav{gap:26px}
+.landing-page .site-head nav a{font-size:14px;color:#59645f;transition:color .18s ease}
+.landing-page .site-head nav a:hover{color:var(--brand)}
+.landing-page .site-head nav .nav-login{padding:9px 16px;border:1px solid #d8d5cc;border-radius:999px;background:#fff;color:var(--ink)}
+
+.landing-content{width:min(640px,42vw);margin-left:6vw;padding-top:78px;position:relative;z-index:2}
+.landing-section{scroll-margin-top:90px}
+.landing-page .hero{display:block;padding:92px 0 78px;min-height:calc(100vh - 78px)}
+.eyebrow,.section-kicker{display:flex;align-items:center;gap:9px;color:#6b756f;font-size:12px;font-weight:700;letter-spacing:.09em;text-transform:uppercase}
+.eyebrow span{width:7px;height:7px;border-radius:50%;background:var(--brand)}
+.landing-page .hero h1{max-width:620px;margin:18px 0 22px;font:600 clamp(45px,5.2vw,70px)/.99 var(--serif);letter-spacing:-.035em;color:#202b28}
+.landing-page .hero h1 em{font-style:normal;color:var(--brand)}
+.landing-page .lede{max-width:560px;font-size:18px;line-height:1.65;color:#64706a;margin-bottom:30px}
+.landing-page .actions{gap:10px}
+.landing-page .actions a{transition:transform .18s ease,box-shadow .18s ease,background .18s ease}
+.landing-page .actions a:hover{transform:translateY(-2px)}
+.landing-page .btn-primary{box-shadow:0 5px 16px rgba(31,92,85,.16)}
+.landing-page .btn-ghost{background:rgba(255,255,255,.72)}
+
+.trust-row{display:flex;gap:26px;margin-top:48px;padding-top:22px;border-top:1px solid #dfdcd2}
+.trust-row div{display:flex;flex-direction:column;gap:2px}
+.trust-row strong{font-size:13px;color:#303b37}
+.trust-row span{font-size:12px;color:#7a827d}
+
+.landing-page .section{padding:88px 0;border-top:1px solid #dfdcd2}
+.landing-page .section h2,.landing-page .closing h2{font:600 clamp(32px,3.2vw,46px)/1.08 var(--serif);letter-spacing:-.025em;margin:12px 0 14px;color:#202b28}
+.landing-page .section .intro{font-size:17px;line-height:1.65;color:#68736e;margin-bottom:32px}
+.landing-page .numbered{max-width:620px}
+.landing-page .numbered li{padding:21px 0;grid-template-columns:52px 1fr;border-color:#dfdcd2}
+.landing-page .numbered li:hover{background:transparent}
+.landing-page .numbered .n{font:600 19px/1 var(--sans);color:#a46a39;padding-top:4px}
+.landing-page .numbered b{font-size:17px;color:#28332f}
+.landing-page .numbered span{font-size:15px;line-height:1.55;color:#727b76}
+
+.landing-page .check-list li{padding:19px 0;border-color:#dfdcd2}
+.landing-page .check-list .ico{width:21px;height:21px;color:var(--brand)}
+.landing-page .check-list b{font-size:16px}
+.landing-page .check-list span{font-size:15px;line-height:1.55}
+
+.cost-card{margin-top:30px;padding:26px;background:#fff;border:1px solid #dedbd1;border-radius:16px;box-shadow:0 8px 26px rgba(31,42,39,.045)}
+.cost-label{display:block;font-size:12px;text-transform:uppercase;letter-spacing:.08em;font-weight:700;color:#7b847f}
+.cost-number{display:block;margin:7px 0 3px;font:600 38px/1 var(--serif);color:var(--ink)}
+.cost-number small{font:600 17px var(--sans);color:#68736e}
+.cost-note{font-size:13px;color:#7a837e}
+.cost-breakdown{margin-top:22px;border-top:1px solid #e4e1d8}
+.cost-breakdown div{display:flex;justify-content:space-between;padding:11px 0;border-bottom:1px solid #e4e1d8;font-size:14px}
+.cost-breakdown span{color:#707a75}.cost-breakdown b{color:#303b37}
+
+.landing-page .closing{padding:88px 0;display:block;border-top:1px solid #dfdcd2}
+.landing-page .closing p{max-width:520px;color:#68736e;margin:0 0 25px}
+.landing-page .site-foot{width:min(640px,42vw);margin-left:6vw;padding:26px 0 45px;border-top:1px solid #dfdcd2;color:#7a837e}
+
+.landing-page .stage3d{top:78px;width:50vw;height:calc(100vh - 78px);background:#eeeae2}
+.landing-page .stage3d::after{content:"";position:absolute;inset:0;background:radial-gradient(circle at 65% 45%,rgba(255,255,255,.12),transparent 42%);pointer-events:none}
+.landing-page .stage3d::before{width:18vw;background:linear-gradient(90deg,#f8f6f1 0%,rgba(248,246,241,.92) 28%,rgba(248,246,241,0) 100%)}
+.landing-page .journey-status{position:absolute;left:5%;top:5%;display:flex;align-items:center;gap:9px;padding:9px 13px;border:1px solid rgba(255,255,255,.72);background:rgba(255,255,255,.62);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border-radius:999px;box-shadow:0 6px 22px rgba(31,42,39,.07);font-size:12px;font-weight:700;color:#38443f;z-index:3}
+.landing-page .status-dot{width:7px;height:7px;border-radius:50%;background:#3e8b5b;box-shadow:0 0 0 3px rgba(62,139,91,.12)}
+.landing-page .scene-note{position:absolute;right:5%;bottom:5%;z-index:3;font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:#7a837e;background:rgba(255,255,255,.55);padding:7px 10px;border-radius:8px;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
+
+@media(max-width:900px){
+  .landing-page .site-head{padding:0 20px}
+  .landing-page .site-head nav a:not(.nav-login){display:none}
+  .landing-content{width:calc(100% - 40px);margin:0 20px;padding-top:78px}
+  .landing-page .hero{min-height:auto;padding:62px 0 48px}
+  .landing-page .hero h1{font-size:clamp(42px,11vw,58px)}
+  .trust-row{gap:14px;flex-wrap:wrap;margin-top:35px}
+  .trust-row div{min-width:125px}
+  .landing-page .stage3d{position:relative;top:auto;right:auto;width:100%;height:43vh;order:-1}
+  .landing-content{display:flex;flex-direction:column}
+  .landing-page .hero{order:1}
+  .landing-page .stage3d{order:0}
+  .landing-page .section,.landing-page .closing{padding:64px 0}
+  .landing-page .site-foot{width:calc(100% - 40px);margin:0 20px}
+}
